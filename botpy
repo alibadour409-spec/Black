@@ -3,59 +3,99 @@ from telebot import types
 import requests
 from bs4 import BeautifulSoup
 import re
+from urllib.parse import urljoin
 
 TOKEN = "9139107038:AAEFdaHsqE2qCZDG34jzitBSKkT7rGf10qI"
 bot = telebot.TeleBot(TOKEN)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-BASE_URL = "https://receive-smss.com"
+SOURCES = [
+    "https://sms24.me/en",
+    "https://quackr.io/temporary-numbers",
+    "https://receive-smss.com",
+]
 
 
-# دالة لجلب قائمة الأرقام المجانية المتاحة من الموقع
-def get_free_numbers():
-    try:
-        res = requests.get(BASE_URL, headers=HEADERS, timeout=15)
-        print("STATUS:", res.status_code)
-        print("HTML SAMPLE:", res.text[:300])
+def extract_numbers_from_html(base_url, html):
+    soup = BeautifulSoup(html, "html.parser")
+    numbers = []
+    seen = set()
 
-        if res.status_code != 200:
-            return []
+    # 1) المحاولة بالبنية الكلاسيكية إن وُجدت
+    boxes = soup.find_all("div", class_="number-boxes-item")
+    for box in boxes[:10]:
+        num_tag = box.find("div", class_="number-boxes-item-number")
+        country_tag = box.find("div", class_="number-boxes-item-country")
+        if num_tag and country_tag:
+            phone = num_tag.text.strip()
+            country = country_tag.text.strip()
+            clean_num = re.sub(r"[^\d]", "", phone)
+            if clean_num and clean_num not in seen:
+                seen.add(clean_num)
+                numbers.append((country, phone, clean_num, urljoin(base_url, f"/sms/{clean_num}/")))
 
-        soup = BeautifulSoup(res.text, "html.parser")
-        numbers = []
-
-        boxes = soup.find_all("div", class_="number-boxes-item")
-        for box in boxes[:10]:  # جلب أول 10 أرقام متاحة
-            num_tag = box.find("div", class_="number-boxes-item-number")
-            country_tag = box.find("div", class_="number-boxes-item-country")
-            if num_tag and country_tag:
-                phone = num_tag.text.strip()
-                country = country_tag.text.strip()
-                clean_num = re.sub(r"[^\d]", "", phone)
-                numbers.append((country, phone, clean_num))
+    if numbers:
         return numbers
-    except Exception as e:
-        print("Error fetching numbers:", repr(e))
-        return []
+
+    # 2) بحث عام عن روابط تحتوي على أرقام هواتف
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        text = a.get_text(" ", strip=True)
+        digits_in_href = re.sub(r"[^\d]", "", href.split("?")[0])
+        digits_in_text = re.findall(r"\+?\d[\d\s\-]{6,15}\d", text)
+
+        clean_num = ""
+        display_phone = ""
+
+        if digits_in_text:
+            display_phone = digits_in_text[0].strip()
+            clean_num = re.sub(r"[^\d]", "", display_phone)
+        elif len(digits_in_href) >= 8 and ("sms" in href.lower() or "number" in href.lower()):
+            clean_num = digits_in_href
+            display_phone = f"+{clean_num}"
+
+        if len(clean_num) >= 7 and clean_num not in seen:
+            seen.add(clean_num)
+            full_url = urljoin(base_url, href)
+            numbers.append(("رقم عام", display_phone, clean_num, full_url))
+            if len(numbers) >= 10:
+                break
+
+    return numbers
 
 
-# دالة لجلب آخر الرسائل الواردة لرقم معين
-def get_messages(clean_num):
+def get_free_numbers():
+    for source_url in SOURCES:
+        try:
+            res = requests.get(source_url, headers=HEADERS, timeout=15)
+            print(f"SOURCE: {source_url} | STATUS: {res.status_code}")
+
+            if res.status_code == 200 and "Just a moment" not in res.text:
+                nums = extract_numbers_from_html(source_url, res.text)
+                if nums:
+                    return nums
+        except Exception as e:
+            print(f"Error on {source_url}:", repr(e))
+    return []
+
+
+def get_messages(page_url):
     try:
-        url = f"{BASE_URL}/sms/{clean_num}/"
-        res = requests.get(url, headers=HEADERS, timeout=15)
-        if res.status_code != 200:
+        res = requests.get(page_url, headers=HEADERS, timeout=15)
+        if res.status_code != 200 or "Just a moment" in res.text:
             return []
 
         soup = BeautifulSoup(res.text, "html.parser")
         messages = []
 
+        # البنية الكلاسيكية
         rows = soup.find_all("div", class_="row message_details")
-        for row in rows[:5]:  # جلب آخر 5 رسائل وصلت للرقم
+        for row in rows[:5]:
             sender = row.find("div", class_="col-md-3")
             msg_text = row.find("div", class_="col-md-6")
             time_ago = row.find("div", class_="col-md-3 text-right")
@@ -63,101 +103,104 @@ def get_messages(clean_num):
             s_text = sender.text.strip() if sender else "غير معروف"
             m_text = msg_text.text.strip() if msg_text else ""
             t_text = time_ago.text.strip() if time_ago else ""
-
             if m_text:
-                messages.append(
-                    f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`"
-                )
-        return messages
+                messages.append(f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`")
+
+        # محاولة بديلة عبر جداول HTML إذا كان الموقع يعرض الرسائل في جدول
+        if not messages:
+            for tr in soup.find_all("tr")[:8]:
+                cols = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"]) if c.get_text(strip=True)]
+                if len(cols) >= 2:
+                    sender_txt = cols[0]
+                    body_txt = " | ".join(cols[1:])
+                    messages.append(f"📩 **المصدر:** {sender_txt}\n💬 **الرسالة:** `{body_txt}`")
+
+        return messages[:5]
     except Exception as e:
         print("Error fetching messages:", repr(e))
         return []
 
 
-# أمر البداية /start
+# حفظ الروابط مؤقتاً في الذاكرة لتجنب طول callback_data
+USER_NUMBERS_CACHE = {}
+
+
 @bot.message_handler(commands=["start"])
 def start(message):
     markup = types.InlineKeyboardMarkup()
-    btn = types.InlineKeyboardButton(
-        "📱 عرض الأرقام المجانية المتاحة", callback_data="list_numbers"
-    )
+    btn = types.InlineKeyboardButton("📱 عرض الأرقام المجانية المتاحة", callback_data="list_numbers")
     markup.add(btn)
     bot.send_message(
         message.chat.id,
-        "أهلاً بك في بوت الأرقام المجانية! 🆓\nاضغط على الزر بالأسفل للحصول على رقم مع استقبال الرسائل مجاناً:",
+        "أهلاً بك في بوت الأرقام المجانية! 🆓\nاضغط على الزر بالأسفل لجلب الأرقام والرسائل:",
         reply_markup=markup,
     )
 
 
-# التعامل مع الأزرار
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+
     if call.data == "list_numbers":
-        bot.answer_callback_query(call.id, "جاري جلب الأرقام من المصدر...")
+        bot.answer_callback_query(call.id, "جاري البحث في المصادر المتاحة...")
         numbers = get_free_numbers()
 
         if not numbers:
             bot.edit_message_text(
-                "⚠️ تعذّر جلب الأرقام حالياً (قد يكون الموقع تحت الضغط أو محجوباً). حاول مجدداً بعد قليل.",
-                call.message.chat.id,
-                call.message.message_id,
+                "⚠️ جميع المصادر المجانية حالياً ترد بحماية (403) أو لا تستجيب من هذا السيرفر.",
+                chat_id,
+                msg_id,
             )
             return
 
+        USER_NUMBERS_CACHE[chat_id] = {clean_num: (phone, url) for _, phone, clean_num, url in numbers}
+
         markup = types.InlineKeyboardMarkup(row_width=1)
-        for country, phone, clean_num in numbers:
+        for country, phone, clean_num, _ in numbers:
             markup.add(
                 types.InlineKeyboardButton(
                     f"{country} | {phone}",
-                    callback_data=f"num_{clean_num}_{phone}",
+                    callback_data=f"view_{clean_num}",
                 )
             )
 
         bot.edit_message_text(
-            "اختر رقماً من القائمة التالية لاستخدامه:",
-            call.message.chat.id,
-            call.message.message_id,
+            "اختر رقماً من القائمة التالية:",
+            chat_id,
+            msg_id,
             reply_markup=markup,
         )
 
-    elif call.data.startswith("num_"):
-        _, clean_num, phone = call.data.split("_", 2)
+    elif call.data.startswith("view_"):
+        clean_num = call.data.replace("view_", "", 1)
+        cached = USER_NUMBERS_CACHE.get(chat_id, {}).get(clean_num)
+
+        if not cached:
+            bot.answer_callback_query(call.id, "انتهت صلاحية القائمة، أعد التحميل.")
+            return
+
+        phone, page_url = cached
         bot.answer_callback_query(call.id, "جاري جلب الرسائل...")
-        messages = get_messages(clean_num)
+        messages = get_messages(page_url)
 
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton(
-                "🔄 تحديث الرسائل (جلب الكود)",
-                callback_data=f"num_{clean_num}_{phone}",
-            )
-        )
-        markup.add(
-            types.InlineKeyboardButton(
-                "🔙 اختيار رقم آخر", callback_data="list_numbers"
-            )
+            types.InlineKeyboardButton("🔄 تحديث الرسائل", callback_data=f"view_{clean_num}"),
+            types.InlineKeyboardButton("🔙 اختيار رقم آخر", callback_data="list_numbers"),
         )
 
         if messages:
             msgs_formatted = "\n\n━━━━━━━━━━━━━━\n\n".join(messages)
-            text = (
-                f"📞 **الرقم المختار:** `{phone}`\n\n"
-                f"📥 **آخر الرسائل الواردة:**\n\n{msgs_formatted}"
-            )
+            text = f"📞 **الرقم:** `{phone}`\n\n📥 **الرسائل الواردة:**\n\n{msgs_formatted}"
         else:
             text = (
-                f"📞 **الرقم المختار:** `{phone}`\n\n"
-                "📭 لا توجد رسائل ظاهرة حالياً أو الموقع يحدّث البيانات. "
-                "اضغط على (تحديث الرسائل) بعد طلب الكود."
+                f"📞 **الرقم:** `{phone}`\n\n"
+                "📭 لا توجد رسائل ظاهرة حالياً أو المصدر يحجب صفحة الرسائل. "
+                "جرّب رقماً آخر أو اضغط تحديث."
             )
 
-        bot.edit_message_text(
-            text,
-            call.message.chat.id,
-            call.message.message_id,
-            parse_mode="Markdown",
-            reply_markup=markup,
-        )
+        bot.edit_message_text(text, chat_id, msg_id, parse_mode="Markdown", reply_markup=markup)
 
 
 print("Bot is running...")
