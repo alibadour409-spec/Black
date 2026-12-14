@@ -21,12 +21,24 @@ SOURCES = [
 ]
 
 
+def fetch_html(url):
+    res = requests.get(url, headers=HEADERS, timeout=15)
+    if res.status_code != 200:
+        return None, res.status_code
+    # ضمان قراءة الأحرف العربية والرموز بشكل صحيح
+    if not res.encoding or res.encoding.lower() == "iso-8859-1":
+        res.encoding = res.apparent_encoding or "utf-8"
+    html = res.text
+    if "Just a moment" in html:
+        return None, res.status_code
+    return html, res.status_code
+
+
 def extract_numbers_from_html(base_url, html):
     soup = BeautifulSoup(html, "html.parser")
     numbers = []
     seen = set()
 
-    # 1) المحاولة بالبنية الكلاسيكية إن وُجدت
     boxes = soup.find_all("div", class_="number-boxes-item")
     for box in boxes[:10]:
         num_tag = box.find("div", class_="number-boxes-item-number")
@@ -42,7 +54,6 @@ def extract_numbers_from_html(base_url, html):
     if numbers:
         return numbers
 
-    # 2) بحث عام عن روابط تحتوي على أرقام هواتف
     for a in soup.find_all("a", href=True):
         href = a["href"]
         text = a.get_text(" ", strip=True)
@@ -72,11 +83,10 @@ def extract_numbers_from_html(base_url, html):
 def get_free_numbers():
     for source_url in SOURCES:
         try:
-            res = requests.get(source_url, headers=HEADERS, timeout=15)
-            print(f"SOURCE: {source_url} | STATUS: {res.status_code}")
-
-            if res.status_code == 200 and "Just a moment" not in res.text:
-                nums = extract_numbers_from_html(source_url, res.text)
+            html, status = fetch_html(source_url)
+            print(f"SOURCE: {source_url} | STATUS: {status}")
+            if html:
+                nums = extract_numbers_from_html(source_url, html)
                 if nums:
                     return nums
         except Exception as e:
@@ -86,12 +96,12 @@ def get_free_numbers():
 
 def get_messages(page_url):
     try:
-        res = requests.get(page_url, headers=HEADERS, timeout=15)
-        print("MSG URL:", page_url, "| STATUS:", res.status_code)
-        if res.status_code != 200 or "Just a moment" in res.text:
+        html, status = fetch_html(page_url)
+        print("MSG URL:", page_url, "| STATUS:", status)
+        if not html:
             return []
 
-        soup = BeautifulSoup(res.text, "html.parser")
+        soup = BeautifulSoup(html, "html.parser")
         messages = []
         seen = set()
 
@@ -107,53 +117,33 @@ def get_messages(page_url):
             t_text = time_ago.text.strip() if time_ago else ""
             if m_text and m_text not in seen:
                 seen.add(m_text)
-                messages.append(
-                    f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`"
-                )
+                messages.append(f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`")
 
-        # 2) جداول HTML
+        # 2) جداول الرسائل (أقرب بنية لرسائل SMS الحقيقية)
         if not messages:
-            for tr in soup.find_all("tr")[:10]:
-                cols = [
-                    c.get_text(" ", strip=True)
-                    for c in tr.find_all(["td", "th"])
-                    if c.get_text(strip=True)
-                ]
+            for tr in soup.find_all("tr"):
+                cols = [c.get_text(" ", strip=True) for c in tr.find_all("td") if c.get_text(strip=True)]
                 if len(cols) >= 2:
-                    joined = " | ".join(cols[1:])
-                    if joined not in seen:
-                        seen.add(joined)
-                        messages.append(
-                            f"📩 **المصدر:** {cols[0]}\n💬 **الرسالة:** `{joined}`"
-                        )
-
-        # 3) بحث مرن في العناصر النصية/الصناديق إذا لم تنجح الطريقتان السابقتان
-        if not messages:
-            candidates = soup.find_all(["div", "li", "p", "article"])
-            for el in candidates:
-                txt = el.get_text(" ", strip=True)
-                if 15 <= len(txt) <= 350 and any(
-                    k in txt.lower()
-                    for k in [
-                        "code", "otp", "pin", "verify", "verification",
-                        "whatsapp", "telegram", "google", "facebook",
-                        "ago", "min", "sec", "كود", "تفعيل", "رمز"
-                    ]
-                ):
-                    if txt not in seen:
-                        seen.add(txt)
-                        messages.append(f"💬 **رسالة محتملة:** `{txt}`")
+                    sender_txt = cols[0]
+                    body_txt = " | ".join(cols[1:])
+                    # تجاهل صفوف التحديثات أو الروابط الترويجية
+                    low = body_txt.lower()
+                    if "version " in low or "share app" in low or "view krispcall" in low:
+                        continue
+                    key = f"{sender_txt}:{body_txt}"
+                    if key not in seen:
+                        seen.add(key)
+                        messages.append(f"📩 **من:** {sender_txt}\n💬 **الرسالة:** `{body_txt}`")
                         if len(messages) >= 5:
                             break
 
-        print("FOUND MESSAGES COUNT:", len(messages))
-        return messages[:5]
+        print("FOUND REAL MESSAGES COUNT:", len(messages))
+        return messages
     except Exception as e:
         print("Error fetching messages:", repr(e))
         return []
 
 
-# حفظ الروابط مؤقتاً في الذاكرة لتجنب طول callback_data
 USER_NUMBERS_CACHE = {}
 
 
@@ -228,8 +218,8 @@ def callback_handler(call):
         else:
             text = (
                 f"📞 **الرقم:** `{phone}`\n\n"
-                "📭 لا توجد رسائل ظاهرة حالياً أو المصدر يحجب صفحة الرسائل. "
-                "جرّب رقماً آخر أو اضغط تحديث."
+                "📭 لا توجد رسائل SMS واضحة لهذا الرقم حالياً. "
+                "جرّب رقماً آخر أو أرسل كوداً للرقم ثم اضغط تحديث."
             )
 
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="Markdown", reply_markup=markup)
