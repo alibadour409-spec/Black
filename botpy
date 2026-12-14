@@ -87,13 +87,15 @@ def get_free_numbers():
 def get_messages(page_url):
     try:
         res = requests.get(page_url, headers=HEADERS, timeout=15)
+        print("MSG URL:", page_url, "| STATUS:", res.status_code)
         if res.status_code != 200 or "Just a moment" in res.text:
             return []
 
         soup = BeautifulSoup(res.text, "html.parser")
         messages = []
+        seen = set()
 
-        # البنية الكلاسيكية
+        # 1) البنية الكلاسيكية
         rows = soup.find_all("div", class_="row message_details")
         for row in rows[:5]:
             sender = row.find("div", class_="col-md-3")
@@ -103,18 +105,48 @@ def get_messages(page_url):
             s_text = sender.text.strip() if sender else "غير معروف"
             m_text = msg_text.text.strip() if msg_text else ""
             t_text = time_ago.text.strip() if time_ago else ""
-            if m_text:
-                messages.append(f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`")
+            if m_text and m_text not in seen:
+                seen.add(m_text)
+                messages.append(
+                    f"📩 **من:** {s_text}\n⏰ **الوقت:** {t_text}\n💬 **الرسالة:** `{m_text}`"
+                )
 
-        # محاولة بديلة عبر جداول HTML إذا كان الموقع يعرض الرسائل في جدول
+        # 2) جداول HTML
         if not messages:
-            for tr in soup.find_all("tr")[:8]:
-                cols = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"]) if c.get_text(strip=True)]
+            for tr in soup.find_all("tr")[:10]:
+                cols = [
+                    c.get_text(" ", strip=True)
+                    for c in tr.find_all(["td", "th"])
+                    if c.get_text(strip=True)
+                ]
                 if len(cols) >= 2:
-                    sender_txt = cols[0]
-                    body_txt = " | ".join(cols[1:])
-                    messages.append(f"📩 **المصدر:** {sender_txt}\n💬 **الرسالة:** `{body_txt}`")
+                    joined = " | ".join(cols[1:])
+                    if joined not in seen:
+                        seen.add(joined)
+                        messages.append(
+                            f"📩 **المصدر:** {cols[0]}\n💬 **الرسالة:** `{joined}`"
+                        )
 
+        # 3) بحث مرن في العناصر النصية/الصناديق إذا لم تنجح الطريقتان السابقتان
+        if not messages:
+            candidates = soup.find_all(["div", "li", "p", "article"])
+            for el in candidates:
+                txt = el.get_text(" ", strip=True)
+                if 15 <= len(txt) <= 350 and any(
+                    k in txt.lower()
+                    for k in [
+                        "code", "otp", "pin", "verify", "verification",
+                        "whatsapp", "telegram", "google", "facebook",
+                        "ago", "min", "sec", "كود", "تفعيل", "رمز"
+                    ]
+                ):
+                    if txt not in seen:
+                        seen.add(txt)
+                        messages.append(f"💬 **رسالة محتملة:** `{txt}`")
+                        if len(messages) >= 5:
+                            break
+
+        print("FOUND MESSAGES COUNT:", len(messages))
         return messages[:5]
     except Exception as e:
         print("Error fetching messages:", repr(e))
